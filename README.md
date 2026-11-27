@@ -6,6 +6,7 @@ Each script is standalone — no framework, no shared package to install, copy t
 ```
 ingest      docx_to_chunks.py · pdf_to_markdown.py
 chunk       markdown_chunker.py · semantic_chunker.py · chunk_overlap_merger.py · chunk_quality_scorer.py · semantic_dedup.py
+scrub       pii_redactor.py (before anything gets embedded or sent to an API)
 enrich      contextual_retrieval.py · late_chunking.py · embedding_cache.py
 index       binary_quant_index.py
 retrieve    hybrid_retriever.py · query_expander.py
@@ -265,4 +266,22 @@ python injection_scanner.py results.json --backend both --spotlight --out clean.
 ```python
 kept, flagged = scan_chunks(chunks, threshold=0.5)
 wrapped, nonce = spotlight(kept)   # system prompt gets SPOTLIGHT_PROMPT.format(tag=f"doc-{nonce}")
+```
+
+### `pii_redactor.py`
+Whatever you index, the system can hand back to anyone who asks the right question: [Zeng et al. 2024](https://arxiv.org/abs/2402.16893) pulled retrieval data out of RAG systems verbatim with plain prompts, and filtering the answer is too late because the vectors leak too ([Morris et al. 2023](https://arxiv.org/abs/2310.06816) reconstruct most 32-token inputs from the embedding alone). So this scrubs chunks at ingest, before embedding and before `contextual_retrieval.py` sends them to an API. Detects emails, phones, cards, IBANs, US SSNs, IPv4 and secrets (API keys, tokens, JWTs, private key blocks). Two things it does that a pile of regexes with `[REDACTED]` doesn't. **Validators**: Luhn for cards, mod-97 for IBANs, octet range for IPs, and a phone check that rejects timestamps, so a 16-digit order number or `2024-11-03 12:30` is left alone. **Keyed tokens**: each value becomes `<EMAIL_3fa9c1d2>`, an HMAC of the normalized value, so the same email gets the same placeholder in every doc and every run. Redact the query with the same key and it still matches the right chunks, with no email stored in the index. A blanket `<EMAIL>` mask (also available, `--mode mask`) can't tell one customer from another. This is pseudonymization, not anonymization: whoever holds the key can test a guess. `--vault` writes the placeholder to original mapping so `restore()` can put values back into an answer for a user who is allowed to see them. Names and addresses need NER, which this doesn't do, but `extra=` takes any callable returning spans (spaCy example in the docstring). On the demo, 11 planted values across 6 chunks are all caught with 0 false positives on 3 lookalike chunks (the same patterns without validators hit 5 times), and a query for one customer's email separates their tickets from another customer's by the same margin as on raw text (+1.70), where mask mode gives 0. That only holds for lexical or hybrid retrieval, a dense embedder alone gets little from a hex token.
+
+**Deps:** stdlib only
+```
+python pii_redactor.py --demo
+export PII_REDACT_KEY=...     # same key at index time and query time
+python pii_redactor.py chunks.json --out redacted.json --vault vault.json
+python pii_redactor.py chunks.json --mode mask --types EMAIL PHONE SECRET
+python pii_redactor.py --query "tickets from dana.lee@example.com"
+```
+```python
+r = Redactor(key=os.environ["PII_REDACT_KEY"])
+clean, stats = redact_chunks(chunks, r)
+q, _ = r.redact(user_query)             # placeholders line up with the index
+answer = restore(llm_answer, r.vault)
 ```
