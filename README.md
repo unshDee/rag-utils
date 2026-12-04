@@ -10,7 +10,7 @@ scrub       pii_redactor.py (before anything gets embedded or sent to an API)
 enrich      contextual_retrieval.py · late_chunking.py · embedding_cache.py
 index       binary_quant_index.py
 retrieve    hybrid_retriever.py · query_expander.py
-rerank      cross_encoder_reranker.py · context_pruner.py
+rerank      cross_encoder_reranker.py · context_pruner.py · recency_rerank.py (current vs. as-of-2021)
 guard       injection_scanner.py (is a retrieved chunk trying to give orders?)
 expand      small_to_big.py (small hits → surrounding window / parent section)
 pack        context_window_packer.py
@@ -284,4 +284,18 @@ r = Redactor(key=os.environ["PII_REDACT_KEY"])
 clean, stats = redact_chunks(chunks, r)
 q, _ = r.redact(user_query)             # placeholders line up with the index
 answer = restore(llm_answer, r.vault)
+```
+
+### `recency_rerank.py`
+Long-lived corpora fill up with near-identical versions of the same doc (refund policy 2021, 2024, 2026), and embeddings don't know what year it is, so "what's the current refund window?" can come back with the 2021 one on top. Always decaying by age isn't the fix either: then "what was it in 2021?" returns 2026 and a solid 2019 explainer loses to last week's thin blog post. This reads the query's time intent first with cheap regexes: **recent** ("latest", "current", "still", "right now") gets a heavy recency weight, **range** ("in 2021", "before 2024", "since 2023", "between 2020 and 2022", "last year") gets a soft penalty for chunks outside the window and measures age from the end of the window, and **neutral** gets a small weight that only breaks ties between versions. Score is `rel * ((1 - w) + w * 0.5 ** (age / half_life))`, multiplicative so a fresh but off-topic chunk can't jump the right answer (the additive blend did exactly that on the demo). Relevance is scaled by the list max, not min-max, since min-max turns a 0.80 vs 0.76 near-tie into 1 vs 0. Optional `--supersede-key` keeps only the newest version per doc so the LLM never sees two contradicting versions, and it's skipped for range queries where the old version is the answer. Same idea as the recency prior in [Grofsky 2025](https://arxiv.org/abs/2509.19376) and [TempRALM](https://arxiv.org/abs/2401.13222) (Gade & Jetcheva 2024), with the query-intent switch on top. Dates come from `date`/`updated_at`/`published`/... on the chunk or its `metadata`, undated chunks get a neutral 0.5 decay. Writes the new score to `score` (old one in `score_raw`), so it feeds `context_window_packer.py` directly. On the demo (6 queries over versioned policies, rate limits, on-call and an evergreen explainer), top-1 is 0.33 for relevance only, 0.50 for always-on decay, 1.00 intent-aware, and supersession takes the refund query from 3 policy versions in context to 1.
+
+**Deps:** stdlib only
+```
+python recency_rerank.py --demo
+python recency_rerank.py results.json --query "current refund window?" --out reranked.json
+python recency_rerank.py results.json --query "..." --date-key updated_at --half-life 90 --supersede-key doc_id
+```
+```python
+temporal_intent("rate limits before 2024")   # {"mode": "range", "end": date(2023, 12, 31), ...}
+ranked = rerank(results, query, half_life_days=180, supersede_key="doc_id")
 ```
