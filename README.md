@@ -9,6 +9,7 @@ chunk       markdown_chunker.py · semantic_chunker.py · chunk_overlap_merger.p
 scrub       pii_redactor.py (before anything gets embedded or sent to an API)
 enrich      contextual_retrieval.py · late_chunking.py · embedding_cache.py
 index       binary_quant_index.py
+cache       semantic_cache.py (asked before? skip everything below)
 retrieve    hybrid_retriever.py · query_expander.py
 rerank      cross_encoder_reranker.py · context_pruner.py · recency_rerank.py (current vs. as-of-2021)
 guard       injection_scanner.py (is a retrieved chunk trying to give orders?)
@@ -298,4 +299,21 @@ python recency_rerank.py results.json --query "..." --date-key updated_at --half
 ```python
 temporal_intent("rate limits before 2024")   # {"mode": "range", "end": date(2023, 12, 31), ...}
 ranked = rerank(results, query, half_life_days=180, supersede_key="doc_id")
+```
+
+### `semantic_cache.py`
+Support and internal-docs traffic repeats itself, and every repeat pays for embed, retrieve, rerank and an LLM call to produce the same answer. The basic fix is [GPTCache](https://aclanthology.org/2023.nlposs-1.24/): embed the query, return the cached answer of anything above a cosine threshold. The trouble is that "refund window for the annual plan" and "refund window for the monthly plan" score higher than most real paraphrases do, so no single threshold separates them, and a false hit is a wrong answer served instantly with nothing in the logs. [MeanCache](https://arxiv.org/abs/2403.02694) (Gill et al. 2024) and [vCache](https://arxiv.org/abs/2502.03771) (Schroeder et al., ICLR 2026) both start from that problem. This does the cheap version, a **lexical guard** after the cosine check: numbers must match, negation must match, and the two queries can't each have a content word the other lacks (monthly/annual, staging/prod, ios/android). It only ever turns a hit into a miss, so it will also reject a real paraphrase that swaps a synonym, which costs one pipeline run. Two more things a cache needs before it's safe to turn on: each entry stores hashes of the chunks its answer came from, so `invalidate_stale(chunks)` after a reindex drops answers whose sources changed or were deleted (TTL is only the backstop), and `scope` (tenant, role, ACL hash) is part of the key so one user's answer is never served to someone who couldn't have retrieved those chunks. `--tune` takes labeled query pairs and prints hit rate and false-hit rate per threshold with and without the guard, because the threshold doesn't transfer between embedders. On the demo (10 paraphrase pairs, 10 near-misses one word apart), cosine alone has no threshold from 0.50 to 0.95 with zero false hits, and the monthly/annual near-miss scores 0.84 against 0.74 for a real paraphrase. With the guard it's 0 false hits at every threshold and 8 of 10 paraphrases still hit. Don't put per-user or time-dependent questions ("my last invoice") through it. Lookup is brute force, fine to ~100k entries.
+
+**Deps:** `numpy`, `sentence-transformers` (optional, falls back to lexical hashing)
+```
+python semantic_cache.py --demo
+python semantic_cache.py --tune pairs.jsonl --model all-MiniLM-L6-v2   # {"a": ..., "b": ..., "same": true}
+```
+```python
+cache = SemanticCache(embedder=model.encode, threshold=0.9, ttl_seconds=86400)
+hit = cache.get(query, scope=tenant_id)
+if not hit:
+    answer = run_pipeline(query)
+    cache.put(query, answer, sources=chunks, scope=tenant_id)
+cache.invalidate_stale(all_chunks)   # after every reindex
 ```
