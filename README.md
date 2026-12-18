@@ -8,7 +8,7 @@ ingest      docx_to_chunks.py · pdf_to_markdown.py
 chunk       markdown_chunker.py · semantic_chunker.py · chunk_overlap_merger.py · chunk_quality_scorer.py · semantic_dedup.py
 scrub       pii_redactor.py (before anything gets embedded or sent to an API)
 enrich      contextual_retrieval.py · late_chunking.py · embedding_cache.py
-index       binary_quant_index.py
+index       binary_quant_index.py · index_sync.py (re-embed only what changed, delete what's gone)
 cache       semantic_cache.py (asked before? skip everything below)
 retrieve    hybrid_retriever.py · query_expander.py
 rerank      cross_encoder_reranker.py · context_pruner.py · recency_rerank.py (current vs. as-of-2021)
@@ -316,4 +316,20 @@ if not hit:
     answer = run_pipeline(query)
     cache.put(query, answer, sources=chunks, scope=tenant_id)
 cache.invalidate_stale(all_chunks)   # after every reindex
+```
+
+### `index_sync.py`
+Reindexing tends to go wrong in one of two ways. Either you upsert everything and never delete, so a doc someone removed in March is still being retrieved in December, or you drop the collection and pay to embed the whole corpus because one paragraph moved. This keeps a small manifest (chunk_id to hashes) and turns a fresh chunks JSON into a plan: **embed** (text the index has never seen), **reuse** (same text under a new chunk_id, copy the old vector), **metadata** (payload update only) and **delete**. Reuse is the part that matters: most chunkers number chunks by position, so one new paragraph at the top shifts every id below it, and a diff keyed on chunk_id re-embeds the rest of the doc for nothing. Same family as [LangChain's indexing API](https://python.langchain.com/docs/how_to/indexing) and the chunk-level change detection in [LiveVectorLake](https://arxiv.org/abs/2601.05270), without the framework. It refuses to run if more than 20% of the index would vanish (usually a parser that crashed halfway), re-embeds everything if the model name changes, and `--drift` compares the manifest to what the vector DB really holds. You bring the DB: `apply_plan()` needs four methods (get, upsert, set_payload, delete), `MemoryStore` in the script shows the shape. Keep `text_hash` in the payload, that's how a rerun after a crash avoids copying a wrong vector, and only save the manifest after the DB write worked. On the demo (82 chunks, then one paragraph added on top, one edited, one 5-chunk doc removed), a rebuild embeds 78, a diff by chunk_id embeds 42, this embeds 2 and leaves 0 stale chunks, where upsert-only leaves 5. `--partial` is for re-ingesting just some docs, but it can't notice a removed doc, so do a full run now and then. Goes well with `semantic_cache.py`, call `invalidate_stale()` after each sync.
+
+**Deps:** stdlib only (plus your embedder and vector DB)
+```
+python index_sync.py --demo
+python index_sync.py chunks.json --manifest index.json --model bge-m3 --plan plan.json
+python index_sync.py --commit plan.json --manifest index.json   # after the plan is applied
+python index_sync.py --drift live.json --manifest index.json    # {chunk_id: text_hash} from the DB, exits 1 on drift
+```
+```python
+plan = make_plan(chunks, load_manifest("index.json"), model="bge-m3")
+apply_plan(plan, chunks, store, embedder=model.encode)
+save_manifest(plan["manifest"], "index.json")   # last, never before the DB write
 ```
