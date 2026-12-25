@@ -10,6 +10,7 @@ scrub       pii_redactor.py (before anything gets embedded or sent to an API)
 enrich      contextual_retrieval.py · late_chunking.py · embedding_cache.py
 index       binary_quant_index.py · index_sync.py (re-embed only what changed, delete what's gone)
 cache       semantic_cache.py (asked before? skip everything below)
+filter      self_query_filter.py ("Atlas pricing in the EU" → product=Atlas, region=eu)
 retrieve    hybrid_retriever.py · query_expander.py
 rerank      cross_encoder_reranker.py · context_pruner.py · recency_rerank.py (current vs. as-of-2021)
 guard       injection_scanner.py (is a retrieved chunk trying to give orders?)
@@ -332,4 +333,22 @@ python index_sync.py --drift live.json --manifest index.json    # {chunk_id: tex
 plan = make_plan(chunks, load_manifest("index.json"), model="bge-m3")
 apply_plan(plan, chunks, store, embedder=model.encode)
 save_manifest(plan["manifest"], "index.json")   # last, never before the DB write
+```
+
+### `self_query_filter.py`
+"What does Atlas cost in the EU" is one topic plus two hard constraints, and embeddings only do the topic. If a chunk says "the pro plan is $40 per seat" and the product name only lives in its metadata, every product's pricing chunk scores the same. Self-query retrieval has an LLM read the question and write the metadata filter, like [Multi-Meta-RAG](https://arxiv.org/abs/2406.13213) (Poliakov & Shvai 2024) and [HyST](https://arxiv.org/abs/2508.18048) do. The catch is that a wrong filter is worse than none: bad ranking leaves the answer at rank 8, a bad filter removes it and nothing in the logs looks broken. So the model's output is treated as a guess. **Catalog**: fields, types and real values are read from your chunks, and the model picks from those. **Validate**: unknown fields are dropped, values resolve to the stored spelling (case, aliases, typos, but `v2.1` never fuzzy-matches `v2.2`), "after 2023" becomes `>= 2024-01-01`, and each condition has to quote the words in the question it came from, which gets rid of the year nobody asked for. **Relax**: if nothing matches, drop the least certain condition and report which one, so the answer can say "nothing for 2026, but...". Chunks without the field pass by default, otherwise a product filter hides the company-wide refund policy. There's also a free `rules` backend that matches known values and years literally. On the demo (83 chunks with the same wording across products, 8 queries, model outputs written by hand to cover the usual mistakes, so not a benchmark of any model), recall@3 is 0.25 with no filter, 0.12 passing the model's filter straight through (6 of 8 queries come back empty), 0.88 validated and 1.00 with relaxing. Applying the same good filter to the top-3 after the search stays at 0.25, so put it inside the vector query. Don't use this for tenant or permission filters, those come from the session and not from what the user typed. For "latest" or "current", use `recency_rerank.py` instead.
+
+**Deps:** stdlib only (rules), `anthropic`, `ANTHROPIC_API_KEY` env var (llm)
+```
+python self_query_filter.py --demo
+python self_query_filter.py chunks.json --show-catalog    # check what it thinks is filterable
+python self_query_filter.py chunks.json --query "Atlas pricing in the EU since 2024" --out filtered.json
+python self_query_filter.py chunks.json --query "..." --backend rules --aliases aliases.json --qdrant
+```
+```python
+catalog = build_catalog(chunks)   # once per index build
+conds, dropped = validate(extract_llm(query, catalog), catalog, query)
+conds, relaxed = relax(conds, count_fn=lambda c: client.count(
+    "docs", count_filter=models.Filter(**to_qdrant(c, keep_missing=False))).count)
+hits = client.query_points("docs", query=qvec, query_filter=models.Filter(**to_qdrant(conds)))
 ```
